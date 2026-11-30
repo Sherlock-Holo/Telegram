@@ -6,7 +6,7 @@ internal class NotificationStickerMediaPolicy {
         const val PREP_TIMEOUT_MS = 3000L
         const val RETRY_TIMEOUT_MS = 3000L
     }
-    enum class State { NONE, WAITING, POSTED_TEXT_RETRYING, COMPLETED, CANCELLED }
+    enum class State { NONE, WAITING, POSTED_TEXT_RETRYING, POSTED_TEXT, COMPLETED, CANCELLED }
     enum class ActionType { NONE, DEFER, POST_WITH_MEDIA, POST_TEXT_AND_RETRY, SILENT_FILL_MEDIA, RELEASE_PROTECT, SKIP }
     data class Key(@JvmField val account: Int, @JvmField val dialogId: Long, @JvmField val messageId: Int)
     class Decision(
@@ -54,7 +54,7 @@ internal class NotificationStickerMediaPolicy {
         val session = sessions[key]
         if (session?.state == State.CANCELLED) return Decision(ActionType.SKIP, session.token)
         if (mediaComplete) {
-            if (session?.state == State.POSTED_TEXT_RETRYING || session?.state == State.WAITING) {
+            if (session?.state == State.POSTED_TEXT_RETRYING || session?.state == State.WAITING || session?.state == State.POSTED_TEXT) {
                 return onMediaReady(key, session.token)
             }
             if (session?.state == State.COMPLETED) {
@@ -70,6 +70,7 @@ internal class NotificationStickerMediaPolicy {
         }
         if (session?.state == State.WAITING) return Decision(ActionType.DEFER, session.token, session.notifyAboutLast)
         if (session?.state == State.POSTED_TEXT_RETRYING) return Decision(ActionType.NONE, session.token, protectOnlyAlertOnce = true)
+        if (session?.state == State.POSTED_TEXT) return Decision(ActionType.NONE, session.token)
         if (notifyAboutLast || session == null || session.state == State.NONE) {
             val wait = session ?: Session(key, 0)
             wait.token = nextToken++
@@ -98,7 +99,7 @@ internal class NotificationStickerMediaPolicy {
             session.protectDialog = false
             return Decision(ActionType.POST_WITH_MEDIA, token, session.notifyAboutLast)
         }
-        if (session.state == State.POSTED_TEXT_RETRYING) {
+        if (session.state == State.POSTED_TEXT_RETRYING || session.state == State.POSTED_TEXT) {
             session.state = State.COMPLETED
             session.protectDialog = false
             markKeepFlagOff(key.account, key.dialogId)
@@ -110,7 +111,7 @@ internal class NotificationStickerMediaPolicy {
     fun onRetryTimeout(key: Key, token: Long): Decision {
         val session = sessions[key]
         if (session == null || session.token != token || session.state != State.POSTED_TEXT_RETRYING) return Decision(ActionType.SKIP, token)
-        session.state = State.COMPLETED
+        session.state = State.POSTED_TEXT
         val hadProtect = session.protectDialog
         session.protectDialog = false
         if (hadProtect) {
@@ -146,9 +147,17 @@ internal class NotificationStickerMediaPolicy {
     fun onProtectArmed(account: Int, dialogId: Long) { keepFlagOffDialogs.remove(account to dialogId) }
     fun hasKeepFlagOff(account: Int, dialogId: Long): Boolean = (account to dialogId) in keepFlagOffDialogs
     fun waitingOrRetryingKeys(account: Int): List<Key> = sessions.values.filter { it.key.account == account && isActive(it.key) }.map { it.key }
-    /** WAITING, RETRYING, and already-ready COMPLETED sessions that may still have queued work. */
+    /** Text already posted and the retry window is over, but a later download/decode may still silently fill. */
+    fun lateFillKeys(account: Int): List<Key> = sessions.values.filter {
+        it.key.account == account && it.state == State.POSTED_TEXT
+    }.map { it.key }
+    /** Sessions that can still attach a cover: first wait, silent retry, or late fill while the notification remains. */
+    fun needsMediaKeys(account: Int): List<Key> = sessions.values.filter {
+        it.key.account == account && (isActive(it.key) || it.state == State.POSTED_TEXT)
+    }.map { it.key }
+    /** WAITING, RETRYING, late-fill POSTED_TEXT, and already-ready COMPLETED sessions that may still have queued work. */
     fun trackedKeys(account: Int): List<Key> = sessions.values.filter {
-        it.key.account == account && (isActive(it.key) || it.state == State.COMPLETED)
+        it.key.account == account && (isActive(it.key) || it.state == State.POSTED_TEXT || it.state == State.COMPLETED)
     }.map { it.key }
     fun hasProtectOnlyAlertOnce(account: Int, dialogId: Long): Boolean = sessions.values.any { it.key.account == account && it.key.dialogId == dialogId && it.protectDialog }
     fun clearProtect(account: Int, dialogId: Long) {
