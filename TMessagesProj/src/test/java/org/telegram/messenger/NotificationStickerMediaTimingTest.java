@@ -57,7 +57,7 @@ public final class NotificationStickerMediaTimingTest {
         queue.advanceTo(3000);
         check("old prep deadline does not finish retry", p.stateOf(a) == State.POSTED_TEXT_RETRYING);
         queue.advanceTo(4000);
-        check("retry actually completes", p.stateOf(a) == State.COMPLETED);
+        check("retry window ends as posted text, still fillable", p.stateOf(a) == State.POSTED_TEXT);
         check("protection actually released", !p.hasProtectOnlyAlertOnce(0, 10));
         check("no timers remain", queue.pending.isEmpty());
     }
@@ -74,7 +74,7 @@ public final class NotificationStickerMediaTimingTest {
         stale.run(); // Simulate an old callback already dequeued when cancelled.
         check("stale callback does not remove replacement", queue.pending.size() == 1);
         queue.advanceTo(3000);
-        check("replacement still runs", p.stateOf(a) == State.COMPLETED);
+        check("replacement still runs", p.stateOf(a) == State.POSTED_TEXT);
     }
     private static void repeatedBuildCannotExtendRetry() {
         Queue queue = new Queue();
