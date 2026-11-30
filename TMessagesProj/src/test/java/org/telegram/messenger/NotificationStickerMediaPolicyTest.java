@@ -29,7 +29,7 @@ public final class NotificationStickerMediaPolicyTest {
         testSameStickerDifferentAccountsIndependent();
         testCancelDialogDoesNotAffectOtherChat();
         testCancelAccountDoesNotAffectOtherAccount();
-        testLateMediaAfterRetryTimeoutIgnored();
+        testLateMediaAfterRetryTimeoutSilentFills();
         testSecondRetryNotStarted();
         testTimeoutsAreBounded();
         testOtherDialogDoesNotAbortWait();
@@ -109,11 +109,15 @@ public final class NotificationStickerMediaPolicyTest {
         Decision fail = policy.onRetryTimeout(key, defer.token);
         assertEq("fail action", ActionType.RELEASE_PROTECT, fail.type);
         assertEq("fail silent", false, fail.notifyAboutLast);
-        assertEq("completed after fail", State.COMPLETED, policy.stateOf(key));
+        assertEq("posted text after fail, still fillable", State.POSTED_TEXT, policy.stateOf(key));
         assertEq("protect cleared after fail", false, policy.hasProtectOnlyAlertOnce(1, 10));
+        assertEq("retry window no longer active", false, policy.isActive(key));
 
         Decision late = policy.onMediaReady(key, defer.token);
-        assertEq("late media after fail skipped", ActionType.SKIP, late.type);
+        assertEq("late media after window silently fills", ActionType.SILENT_FILL_MEDIA, late.type);
+        assertEq("completed after late fill", State.COMPLETED, policy.stateOf(key));
+        Decision again = policy.onMediaReady(key, defer.token);
+        assertEq("already filled session does not fill twice", ActionType.SKIP, again.type);
     }
 
     private static void testCancelDuringWaitDropsTimeout() {
@@ -250,15 +254,16 @@ public final class NotificationStickerMediaPolicyTest {
         assertEq("B still valid", ActionType.POST_WITH_MEDIA, policy.onMediaReady(b, deferB.token).type);
     }
 
-    private static void testLateMediaAfterRetryTimeoutIgnored() {
+    private static void testLateMediaAfterRetryTimeoutSilentFills() {
         NotificationStickerMediaPolicy policy = new NotificationStickerMediaPolicy();
         Key key = key(1, 10, 100);
         Decision defer = policy.onBuild(key, false, true);
         policy.onTimeout(key, defer.token);
         policy.onRetryTimeout(key, defer.token);
+        assertEq("after retry window stays posted-text", State.POSTED_TEXT, policy.stateOf(key));
         Decision late = policy.onMediaReady(key, defer.token);
-        assertEq("no second fill after retry window", ActionType.SKIP, late.type);
-        // A later rebuild with complete media (e.g. another message) can still include it.
+        assertEq("late media after retry window silently fills", ActionType.SILENT_FILL_MEDIA, late.type);
+        assertEq("late fill completes", State.COMPLETED, policy.stateOf(key));
         Decision rebuild = policy.onBuild(key, true, false);
         assertEq("rebuild with media allowed after complete", ActionType.POST_WITH_MEDIA, rebuild.type);
     }
@@ -274,6 +279,9 @@ public final class NotificationStickerMediaPolicyTest {
         policy.onRetryTimeout(key, defer.token);
         Decision after = policy.onBuild(key, false, false);
         assertEq("no second wait after retry window on silent rebuild", ActionType.NONE, after.type);
+        assertEq("still awaiting a late cover", State.POSTED_TEXT, policy.stateOf(key));
+        Decision lateBuild = policy.onBuild(key, true, false);
+        assertEq("rebuild with ready media after window is a silent fill", ActionType.SILENT_FILL_MEDIA, lateBuild.type);
     }
 
     private static void testTimeoutsAreBounded() {
