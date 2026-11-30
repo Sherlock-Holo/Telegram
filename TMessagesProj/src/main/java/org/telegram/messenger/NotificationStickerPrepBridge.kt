@@ -3,8 +3,9 @@ package org.telegram.messenger
 /**
  * Decides what a notification-side fileLoaded may do for one still-valid session.
  * Production [NotificationStickerImages] uses this so a TGS/WebM download can start
- * cover decode inside the existing prep/retry window, without extending that window
- * or starting decode for cancelled / already-finished sessions.
+ * cover decode while the notification is still showing: during the prep/retry window,
+ * and also as a late silent fill after that window. Cancelled or already-filled
+ * sessions are ignored, and this does not extend the sound/retry timers.
  */
 internal object NotificationStickerPrepBridge {
     enum class AfterDownload {
@@ -22,7 +23,8 @@ internal object NotificationStickerPrepBridge {
     ): AfterDownload {
         if (!eligible) return AfterDownload.IGNORE
         if (state != NotificationStickerMediaPolicy.State.WAITING
-            && state != NotificationStickerMediaPolicy.State.POSTED_TEXT_RETRYING) {
+            && state != NotificationStickerMediaPolicy.State.POSTED_TEXT_RETRYING
+            && state != NotificationStickerMediaPolicy.State.POSTED_TEXT) {
             return AfterDownload.IGNORE
         }
         if (mediaComplete) return AfterDownload.COLLECT_ONLY

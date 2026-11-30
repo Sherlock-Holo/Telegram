@@ -28,6 +28,7 @@ public final class NotificationStickerCallbackTest {
     public static void main(String[] args) {
         downloadInFirstWindowStartsDecode();
         downloadInRetryWindowStartsDecode();
+        lateFillAfterWindowStartsDecode();
         expiredSessionDoesNotStartDecode();
         cancelledOrIneligibleIgnored();
         staticCompleteCollectsWithoutDecode();
@@ -58,7 +59,18 @@ public final class NotificationStickerCallbackTest {
         check("RETRYING + document ready starts decode in second window", action == AfterDownload.PREPARE_DECODE);
     }
 
-    // t6 retry completed: do not start notification-side decode or extend the window.
+    // After the retry window, a still-showing notification can decode for a silent fill.
+    private static void lateFillAfterWindowStartsDecode() {
+        AfterDownload action = NotificationStickerPrepBridge.afterDownload(
+                State.POSTED_TEXT, false, true, true);
+        check("POSTED_TEXT + document ready starts late decode", action == AfterDownload.PREPARE_DECODE);
+        check("complete POSTED_TEXT collects only for silent fill",
+                NotificationStickerPrepBridge.afterDownload(State.POSTED_TEXT, true, false, true) == AfterDownload.COLLECT_ONLY);
+        check("ineligible POSTED_TEXT ignored",
+                NotificationStickerPrepBridge.afterDownload(State.POSTED_TEXT, false, true, false) == AfterDownload.IGNORE);
+    }
+
+    // Filled or cancelled sessions must not start another notification-side decode.
     private static void expiredSessionDoesNotStartDecode() {
         check("COMPLETED does not start decode",
                 NotificationStickerPrepBridge.afterDownload(State.COMPLETED, false, true, true) == AfterDownload.IGNORE);

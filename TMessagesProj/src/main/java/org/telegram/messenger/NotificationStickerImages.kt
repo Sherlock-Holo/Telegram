@@ -24,8 +24,10 @@ import java.io.FileOutputStream
  * Complete media only is attached: a full static WebP, or a decoded TGS/WebM still cover. Thumbnails and
  * temporary msg_media_raw URIs are never posted. A hot cache hits immediately. A cold cache waits
  * [NotificationStickerMediaPolicy.PREP_TIMEOUT_MS] for download / frame decode, then posts text and allows
- * exactly one bounded retry of [NotificationStickerMediaPolicy.RETRY_TIMEOUT_MS]. Shared FileLoader
- * downloads used by the chat UI are not cancelled when a notification wait is dropped.
+ * exactly one bounded retry of [NotificationStickerMediaPolicy.RETRY_TIMEOUT_MS]. If the file or cover
+ * becomes ready after that window while the notification is still showing, it is filled silently; the
+ * sound window is not extended. Shared FileLoader downloads used by the chat UI are not cancelled when
+ * a notification wait is dropped.
  */
 internal class NotificationStickerImages(
     private val currentAccount: Int,
@@ -64,7 +66,7 @@ internal class NotificationStickerImages(
         if (path != null) {
             loadTracker.onFinished(path)
         }
-        if (ours || policy.waitingOrRetryingKeys(currentAccount).isNotEmpty()) {
+        if (ours || policy.needsMediaKeys(currentAccount).isNotEmpty()) {
             continuePrepAfterDownload()
             notifyMediaMaybeReady(true)
         }
@@ -190,7 +192,7 @@ internal class NotificationStickerImages(
     }
 
     fun cancelDialog(dialogId: Long) {
-        for (key in ArrayList(policy.waitingOrRetryingKeys(currentAccount))) {
+        for (key in ArrayList(policy.needsMediaKeys(currentAccount))) {
             if (key.dialogId == dialogId) {
                 cancelSession(key)
             }
@@ -201,7 +203,7 @@ internal class NotificationStickerImages(
     }
 
     fun cancelAccount() {
-        for (key in ArrayList(policy.waitingOrRetryingKeys(currentAccount))) {
+        for (key in ArrayList(policy.needsMediaKeys(currentAccount))) {
             cancelSession(key)
         }
         policy.cancelAccount(currentAccount)
@@ -251,7 +253,7 @@ internal class NotificationStickerImages(
 
     private fun collectReadyMedia(): NotificationStickerMediaPolicy.RebuildTargets {
         val targets = NotificationStickerMediaPolicy.RebuildTargets()
-        for (key in ArrayList(policy.waitingOrRetryingKeys(currentAccount))) {
+        for (key in ArrayList(policy.needsMediaKeys(currentAccount))) {
             val messageObject = findMessage(key) ?: continue
             if (getCompleteImage(messageObject) == null) {
                 continue
@@ -277,14 +279,16 @@ internal class NotificationStickerImages(
 
     private fun continuePrepAfterDownload() {
         syncWithPushMessages()
-        for (key in ArrayList(policy.waitingOrRetryingKeys(currentAccount))) {
+        for (key in ArrayList(policy.needsMediaKeys(currentAccount))) {
             val messageObject = findMessage(key) ?: continue
             val eligible = isNotificationEligible(messageObject)
             val complete = getCompleteImage(messageObject) != null
             val needsDecode = !complete && needsNotificationDecode(messageObject)
             val action = NotificationStickerPrepBridge.afterDownload(policy.stateOf(key), complete, needsDecode, eligible)
             if (action == NotificationStickerPrepBridge.AfterDownload.PREPARE_DECODE) {
-                val allowRetry = policy.stateOf(key) == NotificationStickerMediaPolicy.State.POSTED_TEXT_RETRYING
+                val state = policy.stateOf(key)
+                val allowRetry = state == NotificationStickerMediaPolicy.State.POSTED_TEXT_RETRYING
+                    || state == NotificationStickerMediaPolicy.State.POSTED_TEXT
                 prepare(messageObject, allowRetry)
             }
         }
@@ -408,7 +412,9 @@ internal class NotificationStickerImages(
                 }
                 continue
             }
-            if (state == NotificationStickerMediaPolicy.State.CANCELLED || state == NotificationStickerMediaPolicy.State.COMPLETED) {
+            if (state == NotificationStickerMediaPolicy.State.CANCELLED
+                || state == NotificationStickerMediaPolicy.State.COMPLETED
+                || state == NotificationStickerMediaPolicy.State.POSTED_TEXT) {
                 continue
             }
             val wait = policy.onBuild(key, false, false)
@@ -693,9 +699,10 @@ internal class NotificationStickerImages(
 
     /**
      * Decodes one still frame of a TGS / webm sticker on notificationStickerQueue, never on notificationsQueue.
-     * Success tries to complete a wait / silent fill; failure or a [NOTIFICATION_STICKER_DECODE_TIMEOUT] timeout
-     * marks the document failed. One extra decode is allowed during the bounded notification retry.
-     * notificationsQueue only.
+     * Success tries to complete a wait / silent fill, including a late fill after the retry window.
+     * A real decode failure marks the document failed. A [NOTIFICATION_STICKER_DECODE_TIMEOUT] only
+     * logs; the in-flight decode may still finish and fill the notification. One extra decode is
+     * allowed during the bounded retry or late fill. notificationsQueue only.
      */
     private fun requestStickerFrameDecode(out: File?, source: File, lottie: Boolean, fitzModifier: Int, allowDecodeRetry: Boolean) {
         if (out == null) {
@@ -719,9 +726,8 @@ internal class NotificationStickerImages(
         }
         pendingStickerDecodes.add(key)
         val timeout = Runnable {
-            if (pendingStickerDecodes.remove(key)) {
+            if (pendingStickerDecodes.contains(key)) {
                 FileLog.d("sticker notification frame decode timed out $key")
-                failedStickerDecodes.add(key)
             }
         }
         notificationsQueue.postRunnable(timeout, NOTIFICATION_STICKER_DECODE_TIMEOUT)
