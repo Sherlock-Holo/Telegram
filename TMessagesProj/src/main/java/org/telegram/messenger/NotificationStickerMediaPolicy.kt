@@ -179,6 +179,28 @@ internal class NotificationStickerMediaPolicy {
     fun stateOf(key: Key): State = sessions[key]?.state ?: State.NONE
     fun tokenOf(key: Key): Long = sessions[key]?.token ?: 0
     fun isActive(key: Key): Boolean = stateOf(key) == State.WAITING || stateOf(key) == State.POSTED_TEXT_RETRYING
+    /**
+     * Open a late-fillable session without starting the notification download window.
+     * The text notification posts immediately; a later on-disk file can still silently
+     * fill the cover. Cancelled sessions are not revived, and an already-tracked
+     * wait / retry / late-fill / completed session is left unchanged.
+     */
+    fun openLateFill(key: Key): Decision {
+        val session = sessions[key]
+        if (session?.state == State.CANCELLED) return Decision(ActionType.SKIP, session.token)
+        if (session != null && (session.state == State.WAITING
+                || session.state == State.POSTED_TEXT_RETRYING
+                || session.state == State.POSTED_TEXT
+                || session.state == State.COMPLETED)) {
+            return Decision(ActionType.NONE, session.token)
+        }
+        val fresh = Session(key, nextToken++)
+        fresh.state = State.POSTED_TEXT
+        fresh.notifyAboutLast = false
+        fresh.protectDialog = false
+        sessions[key] = fresh
+        return Decision(ActionType.NONE, fresh.token)
+    }
     fun pruneInactive() { sessions.entries.removeAll { !isActive(it.key) } }
     private fun shouldReleaseProtect(account: Int, dialogId: Long, except: Session): Boolean = sessions.values.any {
         it !== except && it.key.account == account && it.key.dialogId == dialogId && it.protectDialog
