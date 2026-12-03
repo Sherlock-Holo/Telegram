@@ -100,15 +100,23 @@ internal class NotificationStickerImages(
             val lastKey = if (lastEligible) keyOf(lastMessageObject) else null
             val lastComplete = lastKey != null && getCompleteImage(lastMessageObject) != null
             val lastCanPrepare = lastKey != null && !lastComplete && canPrepare(lastMessageObject)
-            if (lastCanPrepare && lastKey != null) {
-                val decision = policy.onBuild(lastKey, false, alertCurrent)
-                if (decision.type == NotificationStickerMediaPolicy.ActionType.DEFER) {
-                    prepare(lastMessageObject, allowRetry = false)
-                    scheduleTimeout(lastKey, decision.token, decision.scheduleTimeoutMs, retry = false)
-                    skippedDialogs.add(lastDialogId)
+            val lastCanAwaitLateFill = lastKey != null && canAwaitLateFill(lastMessageObject)
+            when (NotificationStickerShowPlan.decide(lastKey != null, lastComplete, lastCanPrepare, lastCanAwaitLateFill)) {
+                NotificationStickerShowPlan.Kind.WAIT_FOR_MEDIA -> {
+                    val decision = policy.onBuild(lastKey!!, false, alertCurrent)
+                    if (decision.type == NotificationStickerMediaPolicy.ActionType.DEFER) {
+                        prepare(lastMessageObject, allowRetry = false)
+                        scheduleTimeout(lastKey, decision.token, decision.scheduleTimeoutMs, retry = false)
+                        skippedDialogs.add(lastDialogId)
+                    }
                 }
-            } else if (lastComplete && lastKey != null) {
-                policy.onBuild(lastKey, true, alertCurrent)
+                NotificationStickerShowPlan.Kind.POST_WITH_MEDIA -> {
+                    policy.onBuild(lastKey!!, true, alertCurrent)
+                }
+                NotificationStickerShowPlan.Kind.LATE_FILL -> {
+                    policy.openLateFill(lastKey!!)
+                }
+                NotificationStickerShowPlan.Kind.NONE -> {}
             }
             if (alertCurrent && !skippedDialogs.contains(lastDialogId)) {
                 if (policy.abortWaitsForDialog(currentAccount, lastDialogId)) {
@@ -236,6 +244,7 @@ internal class NotificationStickerImages(
         val previous = lastCompleteImages[keyOf(messageObject)]
         val previousFile = previous?.file
         if (previousFile != null && sniffNotificationImageMime(previousFile) != null) {
+            NotificationStickerFrameCache.touch(previousFile, allowedParent = getStickerFrameCacheDir())
             return previous
         }
         return null
@@ -311,7 +320,7 @@ internal class NotificationStickerImages(
             return false
         }
         val documentFile = findStickerDocumentFile(if (singleEmoji) null else messageObject, document)
-        return documentFile != null && document.size > 0 && document.size <= NOTIFICATION_STICKER_MAX_DOCUMENT_SIZE
+        return documentFile != null && NotificationStickerFrameCache.canUseSourceFile(documentFile.length())
     }
 
     private fun enqueueTargetedRebuild(dialogId: Long, alertsByMessage: Map<Int, Boolean>) {
@@ -400,7 +409,7 @@ internal class NotificationStickerImages(
             if (skippedDialogs.contains(messageObject.getDialogId())) {
                 continue
             }
-            if (!isStickerLike(messageObject) || !isNotificationEligible(messageObject) || getCompleteImage(messageObject) != null || !canPrepare(messageObject)) {
+            if (!isStickerLike(messageObject) || !isNotificationEligible(messageObject) || getCompleteImage(messageObject) != null) {
                 continue
             }
             val key = keyOf(messageObject)
@@ -417,13 +426,17 @@ internal class NotificationStickerImages(
                 || state == NotificationStickerMediaPolicy.State.POSTED_TEXT) {
                 continue
             }
-            val wait = policy.onBuild(key, false, false)
-            if (wait.type == NotificationStickerMediaPolicy.ActionType.DEFER) {
-                val timeout = policy.onTimeout(key, wait.token)
-                if (timeout.type == NotificationStickerMediaPolicy.ActionType.POST_TEXT_AND_RETRY) {
-                    prepare(messageObject, allowRetry = true)
-                    scheduleTimeout(key, wait.token, timeout.scheduleTimeoutMs, retry = true)
+            if (canPrepare(messageObject)) {
+                val wait = policy.onBuild(key, false, false)
+                if (wait.type == NotificationStickerMediaPolicy.ActionType.DEFER) {
+                    val timeout = policy.onTimeout(key, wait.token)
+                    if (timeout.type == NotificationStickerMediaPolicy.ActionType.POST_TEXT_AND_RETRY) {
+                        prepare(messageObject, allowRetry = true)
+                        scheduleTimeout(key, wait.token, timeout.scheduleTimeoutMs, retry = true)
+                    }
                 }
+            } else if (canAwaitLateFill(messageObject)) {
+                policy.openLateFill(key)
             }
         }
     }
@@ -538,10 +551,7 @@ internal class NotificationStickerImages(
                 val frameFile = getStickerFrameCacheFile(document.id, fitzModifier)
                 val frameMime = sniffNotificationImageMime(frameFile)
                 if (frameMime != null && frameFile != null) {
-                    val now = System.currentTimeMillis()
-                    if (now - frameFile.lastModified() > 60 * 60 * 1000L) {
-                        frameFile.setLastModified(now)
-                    }
+                    NotificationStickerFrameCache.touch(frameFile, allowedParent = getStickerFrameCacheDir())
                     return Image(frameFile, frameMime, null)
                 }
                 return null
@@ -549,6 +559,7 @@ internal class NotificationStickerImages(
             if (staticWebp && documentFile != null) {
                 val mime = sniffNotificationImageMime(documentFile)
                 if (mime != null) {
+                    // Static WebP is served from the chat cache; do not touch that source file.
                     return Image(documentFile, mime, null)
                 }
             }
@@ -567,10 +578,6 @@ internal class NotificationStickerImages(
             val singleEmoji = messageObject.messageOwner.media !is TLRPC.TL_messageMediaDocument
             var fitzModifier = if (singleEmoji) getEmojiFitzModifier(messageObject.emojiAnimatedStickerColor) else 0
             val staticWebp = fitzModifier == 0 && isStaticWebpSticker(messageObject)
-            val smallDocument = document.size > 0 && document.size <= NOTIFICATION_STICKER_MAX_DOCUMENT_SIZE
-            if (!smallDocument) {
-                return false
-            }
             val documentFile = findStickerDocumentFile(if (singleEmoji) null else messageObject, document)
             val lottie = !staticWebp && (messageObject.isAnimatedSticker() || "application/x-tgsticker" == document.mime_type)
             val video = !staticWebp && !lottie && (messageObject.isVideoSticker() || "video/webm" == document.mime_type)
@@ -581,6 +588,29 @@ internal class NotificationStickerImages(
                 return true
             }
             return canAutoDownloadStickerDocument(messageObject, singleEmoji, document)
+        } catch (e: Exception) {
+            FileLog.e(e)
+            return false
+        }
+    }
+
+    /**
+     * A supported sticker or single-emoji document that may later receive a silent cover,
+     * even when the notification side will not start a download itself.
+     * Missing documents, encrypted dialogs, and non-sticker types are excluded.
+     */
+    private fun canAwaitLateFill(messageObject: MessageObject): Boolean {
+        try {
+            val document: TLRPC.Document? = messageObject.getDocument()
+            if (document == null || DialogObject.isEncryptedDialog(messageObject.getDialogId())) {
+                return false
+            }
+            val singleEmoji = messageObject.messageOwner.media !is TLRPC.TL_messageMediaDocument
+            val fitzModifier = if (singleEmoji) getEmojiFitzModifier(messageObject.emojiAnimatedStickerColor) else 0
+            val staticWebp = fitzModifier == 0 && isStaticWebpSticker(messageObject)
+            val lottie = !staticWebp && (messageObject.isAnimatedSticker() || "application/x-tgsticker" == document.mime_type)
+            val video = !staticWebp && !lottie && (messageObject.isVideoSticker() || "video/webm" == document.mime_type)
+            return staticWebp || lottie || video
         } catch (e: Exception) {
             FileLog.e(e)
             return false
@@ -608,20 +638,19 @@ internal class NotificationStickerImages(
             }
             val loadParent = parentObject
             val staticWebp = fitzModifier == 0 && isStaticWebpSticker(messageObject)
-            val smallDocument = document.size > 0 && document.size <= NOTIFICATION_STICKER_MAX_DOCUMENT_SIZE
             val documentFile = findStickerDocumentFile(if (singleEmoji) null else messageObject, document)
             val lottie = !staticWebp && (messageObject.isAnimatedSticker() || "application/x-tgsticker" == document.mime_type)
             val video = !staticWebp && !lottie && (messageObject.isVideoSticker() || "video/webm" == document.mime_type)
             if (fitzModifier != 0 && !lottie) {
                 fitzModifier = 0
             }
-            val mayLoadDocument = documentFile == null && smallDocument && (staticWebp || lottie || video) && canAutoDownloadStickerDocument(messageObject, singleEmoji, document)
+            val mayLoadDocument = documentFile == null && (staticWebp || lottie || video) && canAutoDownloadStickerDocument(messageObject, singleEmoji, document)
             if (lottie || video) {
                 val frameFile = getStickerFrameCacheFile(document.id, fitzModifier)
                 if (sniffNotificationImageMime(frameFile) != null) {
                     return
                 }
-                if (documentFile != null && smallDocument) {
+                if (documentFile != null && NotificationStickerFrameCache.canUseSourceFile(documentFile.length())) {
                     requestStickerFrameDecode(frameFile, documentFile, lottie, fitzModifier, allowRetry)
                 }
             }
@@ -640,7 +669,8 @@ internal class NotificationStickerImages(
     /**
      * Same rule the chat UI uses for auto-downloading stickers (DownloadController treats them as photos:
      * Wi-Fi / mobile / roaming preset enabled + per-peer mask), plus Android's system Data Saver on metered
-     * networks. When this says no, the notification stays text-only.
+     * networks. When this says no, the notification does not start its own download;
+     * a late-fill session can still attach a cover if the file later appears on disk.
      */
     private fun canAutoDownloadStickerDocument(messageObject: MessageObject, singleEmoji: Boolean, document: TLRPC.Document): Boolean {
         return try {
@@ -748,13 +778,9 @@ internal class NotificationStickerImages(
     }
 
     companion object {
-        private const val NOTIFICATION_STICKER_MAX_DOCUMENT_SIZE = 1024L * 1024
         private const val NOTIFICATION_STICKER_REBUILD_DELAY = 300L
         private const val NOTIFICATION_STICKER_FRAME_SIZE = 512
         private const val NOTIFICATION_STICKER_DECODE_TIMEOUT = 5000L
-        private const val NOTIFICATION_STICKER_CACHE_MAX_FILES = 200
-        private const val NOTIFICATION_STICKER_CACHE_MAX_BYTES = 20L * 1024 * 1024
-        private const val NOTIFICATION_STICKER_CACHE_MAX_AGE = 7L * 24 * 60 * 60 * 1000
 
         private var notificationStickerQueue: DispatchQueue? = null
         private var notificationStickerCacheDir: File? = null
@@ -818,7 +844,7 @@ internal class NotificationStickerImages(
             if (sniffNotificationImageMime(out) != null) {
                 return true // another account already decoded this document
             }
-            if (!source.exists() || source.length() <= 0 || source.length() > NOTIFICATION_STICKER_MAX_DOCUMENT_SIZE) {
+            if (!source.exists() || !NotificationStickerFrameCache.canUseSourceFile(source.length())) {
                 return false
             }
             var bitmap: Bitmap? = null
@@ -890,7 +916,7 @@ internal class NotificationStickerImages(
                 if (!tmp.renameTo(out)) {
                     return false
                 }
-                trimStickerFrameCache(out.parentFile)
+                NotificationStickerFrameCache.trim(out.parentFile)
                 return true
             } catch (e: Throwable) {
                 FileLog.e(e)
@@ -900,39 +926,6 @@ internal class NotificationStickerImages(
                 if (tmp.exists()) {
                     tmp.delete()
                 }
-            }
-        }
-
-        /** Keeps the frame cache small: drops files older than 7 days, then the oldest beyond 200 files / 20 MB. */
-        private fun trimStickerFrameCache(dir: File?) {
-            try {
-                val files = dir?.listFiles() ?: return
-                val now = System.currentTimeMillis()
-                val alive = ArrayList<File>()
-                var total = 0L
-                for (file in files) {
-                    if (now - file.lastModified() > NOTIFICATION_STICKER_CACHE_MAX_AGE || file.name.endsWith(".tmp") && now - file.lastModified() > 60_000) {
-                        file.delete()
-                    } else {
-                        alive.add(file)
-                        total += file.length()
-                    }
-                }
-                if (alive.size <= NOTIFICATION_STICKER_CACHE_MAX_FILES && total <= NOTIFICATION_STICKER_CACHE_MAX_BYTES) {
-                    return
-                }
-                java.util.Collections.sort(alive) { a, b -> java.lang.Long.compare(a.lastModified(), b.lastModified()) }
-                var count = alive.size
-                var i = 0
-                while (i < alive.size && (count > NOTIFICATION_STICKER_CACHE_MAX_FILES || total > NOTIFICATION_STICKER_CACHE_MAX_BYTES)) {
-                    val file = alive[i]
-                    total -= file.length()
-                    count--
-                    file.delete()
-                    i++
-                }
-            } catch (e: Throwable) {
-                FileLog.e(e)
             }
         }
 
