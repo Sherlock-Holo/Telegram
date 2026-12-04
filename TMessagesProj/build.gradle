@@ -1,7 +1,6 @@
 import org.gradle.nativeplatform.platform.internal.DefaultNativePlatform
 
 apply plugin: 'com.android.library'
-apply plugin: 'kotlin-android' // Fork: new code (UnifiedPush) is written in Kotlin
 apply plugin: 'org.telegram.build-plugin'
 apply plugin: 'idea'
 
@@ -191,10 +190,6 @@ android {
         coreLibraryDesugaringEnabled true
     }
 
-    kotlinOptions {
-        jvmTarget = '1.8' // same as compileOptions above
-    }
-
     defaultConfig {
         minSdk 23
 
@@ -297,6 +292,13 @@ android {
     namespace 'org.telegram.messenger'
 }
 
+// Fork Kotlin sources (UnifiedPush, notification stickers, emoji).
+// Official 13.4.x / AGP 9.5.2 already provides built-in Kotlin; do not apply kotlin-android.
+kotlin {
+    compilerOptions {
+        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
+    }
+}
 
 def getProps(String propName) {
     def propsFile = rootProject.file('local.properties')
